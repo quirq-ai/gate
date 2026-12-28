@@ -6,6 +6,8 @@
 #              that nobody applied, or a rule edited in the UI, turns it red.
 #   workflows: the workflow guard over the default branch of every repo in settings/github.toml and
 #              infra-config's repos.toml.
+#   admission: each required check's merge-queue time against gate.toml [admission] (V1-GAT-02); a
+#              report, flagged as warnings, never red.
 # Not a required check; a red run is mailed to whoever last changed the schedule. No secret: the
 # job's own token reads public repos, so bypass actors and admin-only settings print as `unknown`
 # (not checked), never as a match.
@@ -83,3 +85,27 @@ jobs:
           done
       - name: every repo's workflows keep the workflow guard
         run: qqgate workflows .qq/repos/*
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: read the infra-config pin
+        id: pin
+        run: python -c "import tomllib; print('commit=' + tomllib.load(open('pins.toml', 'rb'))['infra-config']['commit'])" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: quirq-ai/infra-config
+          ref: ${{ steps.pin.outputs.commit }}
+          path: .qq/infra-config
+          persist-credentials: false
+      - run: python -m pip install --quiet -e .
+      - name: admission bar per required check (a report, flagged as warnings, never fails the run)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: qqgate admission --config .qq/infra-config || echo "::warning::some required checks are over the admission bar or unread (above)"

@@ -37,6 +37,10 @@
         The repos the org-wide sweeps cover, one per line: settings/github.toml plus every repo of
         the same owner in infra-config's repos.toml. --check exits 1 when repos.toml names a repo
         settings/github.toml does not.
+    qqgate admission --config DIR [--repo NAME] [--runs N] [--json]   (V1-GAT-02)
+        Read-only: each required check's median and slowest merge-queue run against gate.toml
+        [admission] (max_p50_minutes, max_minutes). Exit 1 when a check is over the bar, 2 when a
+        repo's runs could not be read; fewer than 3 runs is "not-measured", never "within".
     qqgate queued-at [--event FILE] [--repository OWNER/NAME] [--json]   (V0-GAT-04)
         In a merge_group job: when the change entered the queue, as RFC 3339 UTC. Inside GitHub
         Actions it also exports QQ_QUEUED_AT to GITHUB_ENV for the result sink. Exit 1, nothing
@@ -676,6 +680,41 @@ def cmd_repos(args) -> int:
     return 1 if args.check and missing else 0
 
 
+def cmd_admission(args) -> int:
+    """V1-GAT-02: measure every required check against gate.toml's admission bar (GETs only)."""
+    from qqgate import admission
+    cfg_root = Path(args.config)
+    try:
+        bar = tomllib.loads((cfg_root / "config" / "gate.toml").read_text())["admission"]
+        max_p50, hard = float(bar["max_p50_minutes"]), float(bar["max_minutes"])
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as e:
+        raise GateError(f"{cfg_root}/config/gate.toml: cannot read [admission]: {e}") from None
+    s = settings.load_settings("github")
+    data = _plan_without_token(args)  # product repos' checks come from infra-config's code, run token-free
+    s, mod, plans, _ = _trusted_plans(data, args.repo, s, cfg_root)
+    token = os.environ.get("QQ_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
+    owner = s["org"]["owner"]
+    results, unread = [], []
+    for p in plans:
+        try:
+            durations = mod.check_durations(owner, p.name, p.checks, token, args.runs)
+        except GateError as e:
+            unread.append(p.name)
+            print(f"unknown  {p.name}: could not read its merge-queue runs: {e}", file=sys.stderr, flush=True)
+            continue
+        results += [admission.judge(p.name, c, durations[c], max_p50, hard) for c in p.checks]
+    if args.json:
+        print(json.dumps({"schema": "qq-admission/1", "max_p50_minutes": max_p50, "max_minutes": hard,
+                          "checks": [r.as_dict() for r in results], "unread": unread}, indent=2))
+    else:
+        for r in results:
+            print(f"{r.state:<13} {r.repo} {r.check}: {r.reason}", flush=True)
+    over = [r for r in results if r.state == "over"]
+    for r in over:
+        print(f"::warning::admission bar: {r.repo} {r.check}: {r.reason}", file=sys.stderr)
+    return 1 if over else 2 if unread else 0
+
+
 def cmd_queued_at(args) -> int:
     event_path = args.event or os.environ.get("GITHUB_EVENT_PATH")
     repository = args.repository or os.environ.get("GITHUB_REPOSITORY")
@@ -753,6 +792,13 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--check", action="store_true", help="exit 1 when the registry names a repo settings do not")
     rp.add_argument("--backend", default="github")
     rp.add_argument("--github", action="store_true", help="print GitHub annotations")
+    ad = sub.add_parser("admission", help="each required check's merge-queue time against the admission bar (V1-GAT-02)")
+    ad.set_defaults(fn=cmd_admission)
+    ad.add_argument("--config", required=True, help="infra-config checkout (pins.toml [infra-config])")
+    ad.add_argument("--repo", action="append", help="limit to these repos (repeatable)")
+    ad.add_argument("--runs", type=int, default=20, help="newest completed merge-queue runs to measure (default 20)")
+    ad.add_argument("--json", action="store_true", help="print qq-admission/1 JSON for the scorecard")
+    ad.add_argument("--no-validate", action="store_true", help=argparse.SUPPRESS)
     qa = sub.add_parser("queued-at", help="when this gate run's change entered the queue (V0-GAT-04)")
     qa.set_defaults(fn=cmd_queued_at)
     qa.add_argument("--event", help="the event payload JSON (default: GITHUB_EVENT_PATH)")

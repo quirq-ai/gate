@@ -716,6 +716,39 @@ def _get_list(url: str, token: str | None) -> list[dict]:
         page += 1
 
 
+
+
+# --- admission bar (V1-GAT-02) -------------------------------------------------------------------
+
+def _minutes(start: str | None, end: str | None) -> float | None:
+    import datetime as dt
+    if not start or not end:
+        return None
+    try:
+        a = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
+        b = dt.datetime.fromisoformat(end.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max((b - a).total_seconds(), 0) / 60
+
+
+def check_durations(owner: str, repo: str, checks: tuple[str, ...], token: str | None,
+                    runs: int = 20) -> dict[str, list[float]]:
+    """Minutes per required check over the newest `runs` completed merge-queue workflow runs: each
+    GitHub Actions job named like the check, from its start to its end. Skipped or cancelled jobs
+    say nothing about speed and are left out; failed ones count (a slow red check still blocks)."""
+    base = f"{API}/repos/{owner}/{repo}/actions/runs"
+    listing = _send("GET", f"{base}?event=merge_group&status=completed&per_page={runs}", token)
+    out: dict[str, list[float]] = {c: [] for c in checks}
+    for run in (listing.get("workflow_runs") or [])[:runs]:
+        jobs = _send("GET", f"{base}/{run['id']}/jobs?per_page=100", token).get("jobs") or []
+        for j in jobs:
+            if j.get("name") in out and j.get("conclusion") in ("success", "failure", "timed_out"):
+                m = _minutes(j.get("started_at"), j.get("completed_at"))
+                if m is not None:
+                    out[j["name"]].append(m)
+    return out
+
 # --- workflow guard ---------------------------------------------------------------------------
 # Workflow guard: three rules every GitHub Actions workflow in the org keeps (the CI/CD plan's item 19;
 # audit lessons from every qq repo).

@@ -90,6 +90,16 @@ targets, and are skipped. Each core repo adds
 sync does not yet). gate runs it in its own presubmit; this repo's `settings-drift` job sweeps the
 other five.
 
+## Admission bar (V1-GAT-02)
+
+`qqgate admission --config DIR [--repo NAME] [--runs N] [--json]` measures every required check
+from its newest completed merge-queue runs (20 by default; GitHub Actions jobs named like the check,
+start to end, failures included) against infra-config `gate.toml [admission]`: the median must stay
+under `max_p50_minutes` (15) and no run may pass `max_minutes` (40, also the queue's own timeout).
+A check over the bar is `over` (exit 1); fewer than 3 runs is `not-measured`, never `within`; a
+repo whose runs cannot be read exits 2. `--json` prints `qq-admission/1` for the scorecard. The
+daily `drift` workflow prints it and warns on anything over the bar.
+
 ## Workflow guard
 
 `qqgate workflows [ROOT...]` holds every GitHub Actions workflow to three rules, read from the YAML
