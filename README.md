@@ -108,7 +108,9 @@ writes); every `uses:` pinned to a full 40-hex commit (or a local `./` path with
 or an image by sha256 digest); every `actions/checkout` with `persist-credentials: false`, unless
 that job's own `permissions:` grant `contents: write` (it checks out to push). The last two rules
 also hold inside every composite action (`action.yml`) in the repo, since a `./` step runs it with
-the job's token. A file that is not valid YAML is a problem of its own and the sweep goes on. Exit 0
+the job's token, and every `./` action a workflow uses is resolved and checked wherever it
+lives; one with no `action.yml` there is a problem. A file that is not valid YAML, or that fails in
+any other way, is a problem of its own and the sweep goes on. Exit 0
 ok, 1 a problem, 2 a ROOT that does not exist or cannot be read. gate's presubmit runs it on gate
 itself (required).
 
@@ -116,8 +118,8 @@ The org-wide sweep covers `qqgate repos --registry <infra-config main>/config/re
 repo in `settings/github.toml` plus every repo infra-config's registry names, so a product onboarded
 there is swept even before gate's settings list it. The `settings-drift` presubmit job only warns.
 The daily `drift` workflow has one job per question, so each is red on its own: `workflows` fails
-until every repo fixes its files; `settings` fails on drift, including a registry repo missing from
-`settings/github.toml` (`qqgate repos --check`).
+until every repo fixes its files; `settings` fails on drift; `registry` fails while
+infra-config's registry names a repo missing from `settings/github.toml` (`qqgate repos --check`).
 
 ## Settings drift
 

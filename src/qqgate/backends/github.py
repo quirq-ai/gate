@@ -831,9 +831,10 @@ def _is_checkout(uses: str) -> bool:
     return path == "actions/checkout" or path.startswith("actions/checkout/")
 
 
-def _step_problems(rel: str, text: str, where: str, steps, at: int, may_keep_token: bool
-                   ) -> list[WorkflowProblem]:
-    """Rules 2 and 3 for a list of steps (a job's, or a composite action's), from offset `at`."""
+def _step_problems(rel: str, text: str, where: str, steps, at: int, may_keep_token: bool,
+                   local: list[str] | None = None) -> list[WorkflowProblem]:
+    """Rules 2 and 3 for a list of steps (a job's, or a composite action's), from offset `at`. Each
+    local `./` action a step uses is added to `local`, so the sweep can check that action too."""
     out: list[WorkflowProblem] = []
     for step in steps if isinstance(steps, list) else ():
         if not isinstance(step, dict) or not isinstance(step.get("uses"), str):
@@ -843,6 +844,8 @@ def _step_problems(rel: str, text: str, where: str, steps, at: int, may_keep_tok
         found = text.find(u, at)
         at = found + len(u) if found >= 0 else at
         line = text.count("\n", 0, found) + 1 if found >= 0 else 1
+        if _local(u) and local is not None:
+            local.append(u)
         if not (_local(u) or PINNED_USES.match(u) or IMAGE.match(u)):
             out.append(WorkflowProblem(rel, line, f"{where}: `uses: {_safe(u)}` is not pinned to a full 40-hex "
                                                   "commit (or an image by sha256 digest, or a ./ path in this repo)"))
@@ -865,9 +868,13 @@ def _load(path: Path, rel: str):
         return "", None, WorkflowProblem(rel, 1, f"cannot read, so not checked: {_safe(str(e))}")
     except yaml.YAMLError as e:
         return "", None, WorkflowProblem(rel, 1, f"not valid YAML, so not checked: {_safe(str(e))}")
+    except Exception as e:  # noqa: BLE001 - any other parser failure is this file's problem, not the sweep's
+        return "", None, WorkflowProblem(rel, 1, f"could not be parsed, so not checked: {type(e).__name__}: "
+                                                 f"{_safe(str(e))[:200]}")
 
 
-def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+def workflow_file_problems(path: Path, rel: str | None = None, local: list[str] | None = None
+                           ) -> list[WorkflowProblem]:
     rel = rel or str(path)
     text, doc, bad = _load(path, rel)
     if bad:
@@ -888,11 +895,15 @@ def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowP
         if isinstance(uses, str) and not (_local(uses) or PINNED_USES.match(uses)):
             out.append(WorkflowProblem(rel, _line(text, uses, at),
                                        f"job {job_id}: `uses: {_safe(uses)}` is not pinned to a full 40-hex commit"))
-        out += _step_problems(rel, text, f"job {job_id}", job.get("steps"), at, _job_writes_contents(job, top))
+        if isinstance(uses, str) and _local(uses) and local is not None:
+            local.append(uses)
+        out += _step_problems(rel, text, f"job {job_id}", job.get("steps"), at, _job_writes_contents(job, top),
+                              local)
     return out
 
 
-def action_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+def action_file_problems(path: Path, rel: str | None = None, local: list[str] | None = None
+                         ) -> list[WorkflowProblem]:
     """Rules 2 and 3 inside a composite action (`action.yml`): a workflow step `uses: ./that/action`
     runs these steps with the job's token, so they keep the same rules. An action has no
     `permissions:`, so its checkouts never keep the token."""
@@ -901,24 +912,60 @@ def action_file_problems(path: Path, rel: str | None = None) -> list[WorkflowPro
     if bad:
         return [bad]
     runs = doc.get("runs") if isinstance(doc, dict) else None
-    if not isinstance(runs, dict) or runs.get("using") != "composite":
+    if not isinstance(runs, dict) or str(runs.get("using")).strip().lower() != "composite":
         return []
-    return _step_problems(rel, text, "composite action", runs.get("steps"), 0, False)
+    return _step_problems(rel, text, "composite action", runs.get("steps"), 0, False, local)
 
 
 SKIP_DIRS = {".git", "node_modules", ".qq", ".venv", "venv"}
 
 
+def _guarded(fn, path: Path, rel: str, local: list[str]) -> list[WorkflowProblem]:
+    """One file's problems; an unexpected error is that file's problem and the sweep goes on."""
+    try:
+        return fn(path, rel, local)
+    except Exception as e:  # noqa: BLE001
+        return [WorkflowProblem(rel, 1, f"could not be checked: {type(e).__name__}: {_safe(str(e))[:200]}")]
+
+
 def workflow_problems(root: Path) -> list[WorkflowProblem]:
     """Every workflow under ROOT/.github/workflows and every composite action in the repo, paths
-    relative to ROOT. A ROOT that is not a directory is an error, never a pass."""
+    relative to ROOT. Every local `./` action a workflow or action uses is resolved and checked too,
+    wherever it lives (a skipped folder included); one that has no action.yml there is a problem. A
+    ROOT that is not a directory is an error, never a pass."""
     if not root.is_dir():
         raise GateError(f"{root}: no such directory, so nothing was checked")
+    base = root.resolve()
     wfs = root / ".github" / "workflows"
     out: list[WorkflowProblem] = []
+    seen: set[Path] = set()
+    local: list[str] = []
     for wf in sorted(p for p in wfs.glob("*") if p.suffix in (".yml", ".yaml") and p.is_file()):
-        out += workflow_file_problems(wf, str(wf.relative_to(root)))
+        seen.add(wf.resolve())
+        out += _guarded(workflow_file_problems, wf, str(wf.relative_to(root)), local)
     for a in sorted(p for p in root.rglob("action.y*ml") if p.name in ("action.yml", "action.yaml") and p.is_file()
                     and not SKIP_DIRS & set(p.relative_to(root).parts[:-1])):
-        out += action_file_problems(a, str(a.relative_to(root)))
+        seen.add(a.resolve())
+        out += _guarded(action_file_problems, a, str(a.relative_to(root)), local)
+    while local:
+        u = local.pop(0)
+        target = (base / u[2:]).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` points outside the repo"))
+            continue
+        if target.is_file() and target.suffix in (".yml", ".yaml"):   # a reusable workflow
+            if target not in seen:
+                seen.add(target)
+                out += _guarded(workflow_file_problems, target, str(target.relative_to(base)), local)
+            continue
+        found = [target / n for n in ("action.yml", "action.yaml") if (target / n).is_file()]
+        if not found:
+            out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` names no action.yml in this repo, so it "
+                                                "could not be checked"))
+            continue
+        if found[0] not in seen:
+            seen.add(found[0])
+            out += _guarded(action_file_problems, found[0], str(found[0].relative_to(base)), local)
     return out

@@ -1,9 +1,9 @@
 # Daily drift check (CI/CD next steps, items 18 and 19). Read-only: GETs and anonymous clones only.
 # One job per question, so each is red on its own and a new failure does not hide behind an old one:
 #   settings:  what GitHub enforces on every repo in settings/github.toml (rulesets, merge queue,
-#              auto-merge) against what `qqgate settings apply` would write, and whether
-#              infra-config's registry names a repo those settings miss. A merged settings change
-#              that nobody applied, or a rule edited in the UI, turns it red.
+#              auto-merge) against what `qqgate settings apply` would write. A merged settings
+#              change that nobody applied, or a rule edited in the UI, turns it red.
+#   registry:  whether infra-config main's repos.toml names a repo settings/github.toml misses.
 #   workflows: the workflow guard over the default branch of every repo in settings/github.toml and
 #              infra-config's repos.toml.
 #   admission: each required check's merge-queue time against gate.toml [admission] (V1-GAT-02); a
@@ -38,16 +38,7 @@ jobs:
           ref: ${{ steps.pin.outputs.commit }}
           path: .qq/infra-config
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: quirq-ai/infra-config
-          path: .qq/infra-config-main
-          persist-credentials: false
       - run: python -m pip install --quiet -e .
-      - name: every repo infra-config's registry names is in settings/github.toml
-        id: registry
-        continue-on-error: true
-        run: qqgate repos --github --check --registry .qq/infra-config-main/config/repos.toml
       - name: live settings match settings/github.toml
         id: drift
         continue-on-error: true
@@ -56,12 +47,29 @@ jobs:
         run: qqgate settings drift --config .qq/infra-config
       - name: verdict
         env:
-          REGISTRY: ${{ steps.registry.outcome }}
           DRIFT: ${{ steps.drift.outcome }}
         run: |
-          echo "registry in settings: $REGISTRY; settings drift: $DRIFT"
+          echo "settings drift: $DRIFT"
           echo "Not checked with this token: bypass actors, allow_auto_merge and classic branch protection (admin only; see the unknown lines)."
-          [ "$REGISTRY" = success ] && [ "$DRIFT" = success ]
+          [ "$DRIFT" = success ]
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: quirq-ai/infra-config
+          path: .qq/infra-config-main
+          persist-credentials: false
+      - run: python -m pip install --quiet -e .
+      - name: every repo infra-config's registry names is in settings/github.toml
+        run: qqgate repos --github --check --registry .qq/infra-config-main/config/repos.toml
   workflows:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
