@@ -187,9 +187,11 @@ allow_auto_merge = true               # agents queue PRs with auto-merge; it ski
 kind = "product"
 # suraj chose c (2026-10-21): no approval and no code-owner review; xo PRs land on xo-presubmit
 # alone. Every merge to main deploys xo.quirq.dev, and nothing on GitHub makes anyone read a PR
-# first, changes to xo's own CI included. suraj wants xo to be where the gardener gets really
-# tested, but that is separate work: gardener pins infra-config bf3ad29, which predates xo (#37), so
-# until it repins nothing reverts a bad landing on xo automatically.
+# first, changes to xo's own CI included. Since xo #98 that also covers PyPI: release.yml publishes
+# quirq-xo when a v* tag is pushed for a commit on main, and v* tags are not locked here, so only
+# the `pypi` environment's own reviewers (if any) stand between a landed PR plus a tag and a
+# release. TODO(suraj): reconfirm c with PyPI in scope. gardener now pins infra-config 40d8f2b,
+# which lists xo (#37).
 required_approvals = 0
 transitional_checks = []
 dependabot_branches = false           # no Dependabot roller for xo (infra-config rollers.toml)
