@@ -18,8 +18,8 @@
         apply refuses).
     qqgate settings drift --config DIR [--repo NAME]
         Read-only (GETs): does what GitHub enforces match settings/github.toml? Exit 1 when a ruleset
-        of ours is missing or differs, or a repo setting differs; what the token cannot read is
-        `unknown`, never a match. Token from QQ_GITHUB_TOKEN or GITHUB_TOKEN (read access is enough).
+        of ours is missing or differs, or a repo setting differs; exit 2 when a repo could not be
+        read. A field the token cannot see is `unknown`, never a match. Token from QQ_GITHUB_TOKEN or GITHUB_TOKEN (read access is enough).
     qqgate settings check --settings FILE [--repo NAME]
         Read-only (GETs): what already protects each repo in FILE (classic protection, other rulesets,
         required reviews, squash off), its visibility and Actions permissions, whatever its
@@ -520,7 +520,7 @@ def _drift(args) -> int:
     ruleset of ours and every repo setting is compared with what `apply` would write; a ruleset that
     is missing or differs, or a setting that differs, is drift (exit 1). A read that fails, or a field
     the token cannot see (bypass actors, repo settings need admin), is printed as `unknown`, never
-    as a match. Org rulesets are compared only when enabled. Any token works for public repos; with
+    as a match; a repo that could not be read at all makes the exit 2. Org rulesets are compared only when enabled. Any token works for public repos; with
     none, GitHub's anonymous limit (60 requests an hour) is too low for every repo."""
     if _user_mode(args):
         raise GateError("settings drift compares gate's own settings; a user org runs `settings check`")
@@ -532,13 +532,14 @@ def _drift(args) -> int:
     s, mod, plans, org = _trusted_plans(data, args.repo, s, Path(args.config))
     token = os.environ.get("QQ_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
     owner = s["org"]["owner"]
-    drifted, unknown = [], []
+    drifted, unknown, unread = [], [], []
     for p in plans:
         r = next(r for r in s["repo"] if r["name"] == p.name)
         try:
             found = mod.drift_repo(owner, p.name, list(p.rulesets), settings.repo_settings(r), token)
         except GateError as e:
             found = [("unknown", f"could not read: {e}")]
+            unread.append(p.name)
         for level, line in found:
             print(f"{level:<8} {p.name}: {line}", flush=True)
             (drifted if level == "DRIFT" else unknown if level == "unknown" else []).append(f"{p.name}: {line}")
@@ -548,7 +549,8 @@ def _drift(args) -> int:
             print(f"unknown  org {w['ruleset']}: not compared (an org ruleset needs an admin:org token to read)",
                   flush=True)
     print(f"done     {len(drifted)} drift(s), {len(unknown)} unknown, {len(plans)} repo(s)", flush=True)
-    return 1 if drifted else 0
+    # A repo that could not be read at all is not a match: exit 2, "could not decide".
+    return 1 if drifted else 2 if unread else 0
 
 
 def _check(args) -> int:

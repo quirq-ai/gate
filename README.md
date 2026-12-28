@@ -108,7 +108,7 @@ that is not YAML. gate's presubmit runs it on gate itself (required). Every repo
 only. A ruleset of ours that is missing or differs, or a setting that differs, is drift (exit 1):
 a settings PR that was merged but never applied, or a rule changed in the UI. GitHub shows bypass
 actors and merge settings only to admins; with a lesser token those print as `unknown`, never as a
-match, and the rest of the ruleset is still compared. The daily `drift` workflow (05:23 UTC) runs
+match, and the rest of the ruleset is still compared; a repo that cannot be read at all exits 2. The daily `drift` workflow (05:23 UTC) runs
 it with the job's own read-only token. To fix drift, an admin runs `scripts/apply.sh`
 ([docs/apply-settings.md](docs/apply-settings.md)); the dry run shows the same differences.
 

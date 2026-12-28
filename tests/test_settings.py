@@ -1175,5 +1175,6 @@ def test_settings_drift_cli(apply_env, config_root, capsys):
     assert "unknown  sync: could not read: GitHub API GET x: 403 Forbidden" in out
     assert "done     1 drift(s), 1 unknown, 3 repo(s)" in out
     assert seen == {"gate": "t", "sync": "t", "toolchains": "t"}
-    apply_env.setattr(github, "drift_repo", lambda *a: [("ok", "fine")])
+    assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "sync"]) == 2
+    apply_env.setattr(github, "drift_repo", lambda *a: [("ok", "fine"), ("unknown", "bypass_actors hidden")])
     assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate"]) == 0
