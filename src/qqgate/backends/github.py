@@ -462,38 +462,71 @@ def plan_repo_settings(owner: str, repo: str, wanted: dict, token: str) -> list[
              "body": {k: v}, "diff": [], "now": live.get(k)} for k, v in sorted(wanted.items())]
 
 
+RULESET_CORE = ("enforcement", "target", "conditions", "rules")   # what a ruleset enforces
+
+
 def drift_repo(owner: str, repo: str, wanted: list[dict], wanted_settings: dict,
                token: str | None) -> list[tuple[str, str]]:
-    """`settings drift` for one repo, GETs only: ("ok" | "DRIFT" | "unknown", line) per ruleset of
-    ours and per repo setting. GitHub shows a ruleset's bypass actors and a repo's merge settings
-    only to admins; a field it leaves out is `unknown`, and the rest of the ruleset is still compared."""
+    """`settings drift` for one repo, GETs only: ("ok" | "DRIFT" | "unknown" | "unread", line).
+
+    A ruleset is `ok` only when every field of ours was in GitHub's answer and matched. GitHub shows
+    bypass actors (and a repo's merge settings) only to admins: a ruleset whose other fields match
+    but whose bypass actors were hidden is `unknown`, naming what was not checked, never `ok`. A
+    hidden enforcement, target, conditions or rules means the ruleset was not really read: `unread`,
+    which the CLI counts like a repo it could not read (exit 2). Rulesets on the repo that settings
+    do not name, and classic branch protection, are drift too: either can wedge the queue."""
     out: list[tuple[str, str]] = []
     base = f"{API}/repos/{owner}/{repo}/rulesets"
-    existing = {r["name"]: r["id"] for r in _send("GET", f"{base}?includes_parents=false&per_page=100", token)
+    existing = {r.get("name"): r.get("id") for r in _send("GET", f"{base}?includes_parents=false&per_page=100", token)
                 if isinstance(r, dict)}
     for rs in wanted:
         if rs["name"] not in existing:
             out.append(("DRIFT", f"ruleset {rs['name']} is missing (apply would create it)"))
             continue
         live = _send("GET", f"{base}/{existing[rs['name']]}", token)
-        hidden = sorted(k for k in rs if k not in live) if isinstance(live, dict) else []
-        ours = {k: v for k, v in rs.items() if k not in hidden}
-        diff = _diff(live, ours)
+        if not isinstance(live, dict):
+            out.append(("unread", f"ruleset {rs['name']}: GitHub's answer is not a ruleset"))
+            continue
+        hidden = sorted(k for k in rs if k not in live)
+        diff = _diff(live, {k: v for k, v in rs.items() if k not in hidden})
         if diff:
             out.append(("DRIFT", f"ruleset {rs['name']} differs: {', '.join(diff)}"))
-        else:
+        core = [k for k in hidden if k in RULESET_CORE]
+        if core:
+            out.append(("unread", f"ruleset {rs['name']}: GitHub's answer has no {', '.join(core)}, so it was "
+                                  "not compared"))
+        elif hidden and not diff:
+            out.append(("unknown", f"ruleset {rs['name']}: the rest matches, but {', '.join(hidden)} not checked "
+                                   "(not visible to this token; needs admin)"))
+        elif not diff:
             out.append(("ok", f"ruleset {rs['name']} matches"))
-        if hidden:
-            out.append(("unknown", f"ruleset {rs['name']}: {', '.join(hidden)} not visible to this token"))
-    if wanted_settings:
-        info = _send("GET", f"{API}/repos/{owner}/{repo}", token)
-        for k, v in sorted(wanted_settings.items()):
-            if k not in info:
-                out.append(("unknown", f"setting {k}: not visible to this token (needs admin)"))
-            elif info[k] != v:
-                out.append(("DRIFT", f"setting {k} is {json.dumps(info[k])}, settings say {json.dumps(v)}"))
-            else:
-                out.append(("ok", f"setting {k} = {json.dumps(v)}"))
+    ours = {rs["name"] for rs in wanted}
+    for name in sorted(str(n) for n in existing if n not in ours):
+        out.append(("DRIFT", f"ruleset {name} is on the repo but not in settings (added outside gate)"))
+    info = _send("GET", f"{API}/repos/{owner}/{repo}", token)
+    for k, v in sorted(wanted_settings.items()):
+        if k not in info:
+            out.append(("unknown", f"setting {k}: not checked (not visible to this token; needs admin)"))
+        elif info[k] != v:
+            out.append(("DRIFT", f"setting {k} is {json.dumps(info[k])}, settings say {json.dumps(v)}"))
+        else:
+            out.append(("ok", f"setting {k} = {json.dumps(v)}"))
+    branch = info.get("default_branch") if isinstance(info, dict) else None
+    if not branch:
+        out.append(("unknown", "classic branch protection: not checked (no default branch in GitHub's answer)"))
+        return out
+    try:
+        prot = _send("GET", f"{API}/repos/{owner}/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
+                     token)
+    except GateError as e:
+        if " 404 " in str(e) and "Branch not protected" in str(e):
+            out.append(("ok", f"no classic branch protection on {branch}"))
+        else:   # a non-admin token gets 404 Not Found or 403 here: unknown, not "none"
+            out.append(("unknown", f"classic branch protection on {branch}: not checked (needs admin)"))
+        return out
+    checks = ((prot.get("required_status_checks") or {}).get("contexts")) or [] if isinstance(prot, dict) else []
+    out.append(("DRIFT", f"classic branch protection on {branch} (required checks: {', '.join(checks) or 'none'}); "
+                         "gate uses rulesets only, and it stacks with them"))
     return out
 
 
@@ -547,6 +580,19 @@ def owner_repo(source: str) -> str:
     if len(parts) != 3 or parts[0] != "github.com":
         raise GateError(f"{source!r} is not a github.com/<owner>/<repo> source")
     return f"{parts[1]}/{parts[2]}"
+
+
+def registry_repos(registry: dict, owner: str) -> list[str]:
+    """The names of the repos infra-config's repos.toml lists under `owner` (by their source)."""
+    out = []
+    for r in registry.get("repo") or ():
+        src = r.get("source") if isinstance(r, dict) else None
+        if not isinstance(src, str):
+            raise GateError(f"repos.toml: an entry has no source: {r!r}")
+        o, name = owner_repo(src).split("/")
+        if o.lower() == owner.lower():
+            out.append(name)
+    return out
 
 
 def _get(url: str, token: str | None) -> dict:
@@ -683,8 +729,12 @@ def _get_list(url: str, token: str | None) -> list[dict]:
 #    `permissions:` grant `contents: write`: it checks out in order to push, and says so where a
 #    reviewer sees it.
 #
-# Backend: GitHub. The rules read the YAML only; nothing runs. `qqgate workflows [ROOT]` exits 0
-# when every workflow keeps them, 1 when one does not, 2 when a file cannot be read.
+# Rules 2 and 3 also hold inside every composite action (`action.yml`) in the repo: a `./` step runs
+# it with the job's token. A local `./` path may not carry a ref or climb out with `..`.
+#
+# Backend: GitHub. The rules read the YAML only; nothing runs. `qqgate workflows ROOT...` exits 0
+# when every workflow keeps them, 1 when one does not (a file that is not valid YAML is a problem
+# too, and the sweep goes on), 2 when a ROOT does not exist or cannot be read.
 
 PINNED_USES = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$")
 IMAGE = re.compile(r"^[a-z]+://[^@\s]+@sha256:[0-9a-f]{64}$")   # a container image, by digest
@@ -732,16 +782,63 @@ def _job_writes_contents(job: dict, top) -> bool:
     return isinstance(perm, dict) and str(perm.get("contents")) == "write"
 
 
-def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+def _safe(text: str) -> str:
+    """Text from the file, printed with control characters escaped, so a crafted `uses:` cannot start
+    a log line of its own (a workflow command such as `::stop-commands::`)."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
+
+
+def _local(uses: str) -> bool:
+    """A local action: `./path` inside this repo, with no ref and no way out of it."""
+    return uses.startswith("./") and "@" not in uses and ".." not in uses.split("/")
+
+
+def _is_checkout(uses: str) -> bool:
+    path = uses.split("@", 1)[0].strip().lower().rstrip("/")
+    return path == "actions/checkout" or path.startswith("actions/checkout/")
+
+
+def _step_problems(rel: str, text: str, where: str, steps, at: int, may_keep_token: bool
+                   ) -> list[WorkflowProblem]:
+    """Rules 2 and 3 for a list of steps (a job's, or a composite action's), from offset `at`."""
+    out: list[WorkflowProblem] = []
+    for step in steps if isinstance(steps, list) else ():
+        if not isinstance(step, dict) or not isinstance(step.get("uses"), str):
+            continue
+        u = step["uses"].strip()
+        # Steps are in file order, so each one's line is the next `uses: <u>` after the last.
+        found = text.find(u, at)
+        at = found + len(u) if found >= 0 else at
+        line = text.count("\n", 0, found) + 1 if found >= 0 else 1
+        if not (_local(u) or PINNED_USES.match(u) or IMAGE.match(u)):
+            out.append(WorkflowProblem(rel, line, f"{where}: `uses: {_safe(u)}` is not pinned to a full 40-hex "
+                                                  "commit (or an image by sha256 digest, or a ./ path in this repo)"))
+        if _is_checkout(u):
+            w = step.get("with")
+            persist = w.get("persist-credentials") if isinstance(w, dict) else None
+            if persist is not False and str(persist).lower() != "false" and not may_keep_token:
+                out.append(WorkflowProblem(rel, line, f"{where}: actions/checkout keeps the token in .git/config; "
+                                                      "add `with: persist-credentials: false` (or grant the job "
+                                                      "`contents: write` if it checks out to push)"))
+    return out
+
+
+def _load(path: Path, rel: str):
     import yaml  # as in settings.workflow_jobs: only the commands that read YAML need it
-    rel = rel or str(path)
     try:
         text = path.read_text()
-        doc = yaml.safe_load(text)
+        return text, yaml.safe_load(text), None
     except (OSError, UnicodeDecodeError) as e:
-        raise GateError(f"{rel}: cannot read: {e}") from None
+        return "", None, WorkflowProblem(rel, 1, f"cannot read, so not checked: {_safe(str(e))}")
     except yaml.YAMLError as e:
-        raise GateError(f"{rel}: not valid YAML: {e}") from None
+        return "", None, WorkflowProblem(rel, 1, f"not valid YAML, so not checked: {_safe(str(e))}")
+
+
+def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+    rel = rel or str(path)
+    text, doc, bad = _load(path, rel)
+    if bad:
+        return [bad]   # a broken file is a problem of its own; the sweep goes on to the rest
     if not isinstance(doc, dict):
         return [WorkflowProblem(rel, 1, "not a workflow (the file is not a YAML mapping)")]
     out: list[WorkflowProblem] = []
@@ -749,38 +846,46 @@ def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowP
     why = _top_permissions(top)
     if why:
         out.append(WorkflowProblem(rel, _line(text, "permissions:") if top is not None else 1, why))
-    for job_id, job in (doc.get("jobs") or {}).items():
+    jobs = doc.get("jobs")
+    for job_id, job in (jobs.items() if isinstance(jobs, dict) else ()):
         if not isinstance(job, dict):
             continue
         at = max(text.find(f"{job_id}:"), 0)
         uses = job.get("uses")
-        if isinstance(uses, str) and not (uses.startswith("./") or PINNED_USES.match(uses)):
+        if isinstance(uses, str) and not (_local(uses) or PINNED_USES.match(uses)):
             out.append(WorkflowProblem(rel, _line(text, uses, at),
-                               f"job {job_id}: `uses: {uses}` is not pinned to a full 40-hex commit"))
-        for step in job.get("steps") or ():
-            if not isinstance(step, dict) or not isinstance(step.get("uses"), str):
-                continue
-            u = step["uses"].strip()
-            # Steps are in file order, so each one's line is the next `uses: <u>` after the last.
-            found = text.find(u, at)
-            at = found + len(u) if found >= 0 else at
-            line = text.count("\n", 0, found) + 1 if found >= 0 else 1
-            if not (u.startswith("./") or PINNED_USES.match(u) or IMAGE.match(u)):
-                out.append(WorkflowProblem(rel, line, f"job {job_id}: `uses: {u}` is not pinned to a full 40-hex commit "
-                                              "(or an image by sha256 digest)"))
-            if u.split("@", 1)[0].lower() == "actions/checkout":
-                persist = (step.get("with") or {}).get("persist-credentials")
-                if persist is not False and str(persist).lower() != "false" and not _job_writes_contents(job, top):
-                    out.append(WorkflowProblem(rel, line, f"job {job_id}: actions/checkout keeps the token in .git/config; "
-                                                  "add `with: persist-credentials: false` (or grant the job "
-                                                  "`contents: write` if it checks out to push)"))
+                                       f"job {job_id}: `uses: {_safe(uses)}` is not pinned to a full 40-hex commit"))
+        out += _step_problems(rel, text, f"job {job_id}", job.get("steps"), at, _job_writes_contents(job, top))
     return out
 
 
+def action_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+    """Rules 2 and 3 inside a composite action (`action.yml`): a workflow step `uses: ./that/action`
+    runs these steps with the job's token, so they keep the same rules. An action has no
+    `permissions:`, so its checkouts never keep the token."""
+    rel = rel or str(path)
+    text, doc, bad = _load(path, rel)
+    if bad:
+        return [bad]
+    runs = doc.get("runs") if isinstance(doc, dict) else None
+    if not isinstance(runs, dict) or runs.get("using") != "composite":
+        return []
+    return _step_problems(rel, text, "composite action", runs.get("steps"), 0, False)
+
+
+SKIP_DIRS = {".git", "node_modules", ".qq", ".venv", "venv"}
+
+
 def workflow_problems(root: Path) -> list[WorkflowProblem]:
-    """Every workflow under ROOT/.github/workflows, paths relative to ROOT."""
+    """Every workflow under ROOT/.github/workflows and every composite action in the repo, paths
+    relative to ROOT. A ROOT that is not a directory is an error, never a pass."""
+    if not root.is_dir():
+        raise GateError(f"{root}: no such directory, so nothing was checked")
     wfs = root / ".github" / "workflows"
     out: list[WorkflowProblem] = []
     for wf in sorted(p for p in wfs.glob("*") if p.suffix in (".yml", ".yaml") and p.is_file()):
         out += workflow_file_problems(wf, str(wf.relative_to(root)))
+    for a in sorted(p for p in root.rglob("action.y*ml") if p.name in ("action.yml", "action.yaml") and p.is_file()
+                    and not SKIP_DIRS & set(p.relative_to(root).parts[:-1])):
+        out += action_file_problems(a, str(a.relative_to(root)))
     return out

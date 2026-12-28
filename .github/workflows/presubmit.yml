@@ -114,11 +114,22 @@ jobs:
             qqgate guard --repo "$r" --github ".qq/repos/$r" || failed="$failed $r"
           done
           [ -z "$failed" ] || { echo "::error::not agnostic:$failed"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: quirq-ai/infra-config
+          path: .qq/infra-config-main
+          persist-credentials: false
       - name: every repo's workflows keep the workflow guard (warnings here; the daily drift workflow fails on them)
         run: |
-          # Each repo in settings/github.toml is swept, so a new repo cannot skip the guard. Fixes land
-          # in that repo; until they do, the daily run (drift.yml) is red and this job warns.
-          qqgate workflows .qq/repos/* || echo "::warning::some repos break the workflow guard (listed above)"
+          # Each repo in settings/github.toml or infra-config's registry is swept, so a new repo cannot
+          # skip the guard. Fixes land in that repo; until they do, the daily run (drift.yml) is red
+          # and this job warns. Registry repos missing from settings are cloned beside the others.
+          qqgate repos --github --registry .qq/infra-config-main/config/repos.toml > "$RUNNER_TEMP/repos.txt"
+          for r in $(cat "$RUNNER_TEMP/repos.txt"); do
+            [ -d ".qq/repos/$r" ] || git clone --quiet --depth 1 "https://github.com/quirq-ai/$r" ".qq/extra/$r"
+          done
+          qqgate workflows .qq/repos/* $(ls -d .qq/extra/* 2>/dev/null) \
+            || echo "::warning::some repos break the workflow guard (listed above)"
       - name: which repos are safe to apply today
         run: |
           infra=$(python -c "import tomllib; print(' '.join('--repo ' + r['name'] for r in tomllib.load(open('settings/github.toml','rb'))['repo'] if r['kind'] == 'infra'))")

@@ -114,11 +114,95 @@ def test_lines_follow_each_step(tmp_path):
     assert p.line == 12
 
 
-def test_bad_yaml_is_an_error(tmp_path):
-    root = repo(tmp_path, {"a.yml": "jobs: [\n"})
-    with pytest.raises(GateError, match="not valid YAML"):
-        github.workflow_problems(root)
-    assert main(["workflows", str(root)]) == 2
+def test_bad_yaml_is_a_problem_and_the_sweep_goes_on(tmp_path, capsys):
+    broken = repo(tmp_path / "broken", {"a.yml": "jobs: [\n", "b.yml": GOOD.replace(SHA, "v7")})
+    later = repo(tmp_path / "later", {"a.yml": GOOD.replace(SHA, "main")})
+    msgs = messages(broken)
+    assert any("not valid YAML, so not checked" in m for m in msgs) and any("`uses: actions/checkout@v7`" in m
+                                                                           for m in msgs)
+    assert main(["workflows", str(broken), str(later)]) == 1
+    assert "later: 1 workflow problem(s)" in capsys.readouterr().out
+
+
+def test_a_with_that_is_not_a_mapping_is_a_problem_not_a_crash(tmp_path):
+    bad = GOOD.replace("            with:\n              persist-credentials: false\n", "            with: foo\n")
+    assert len(messages(repo(tmp_path, {"a.yml": bad}))) == 1
+
+
+def test_a_missing_root_is_not_a_pass(tmp_path, capsys):
+    good = repo(tmp_path / "good", {"a.yml": GOOD})
+    assert main(["workflows", str(tmp_path / "nope")]) == 2
+    assert main(["workflows", str(tmp_path / "nope"), str(good)]) == 2
+    out = capsys.readouterr().out
+    assert "nope: not checked" in out and "good: workflows ok" in out
+    with pytest.raises(GateError, match="no such directory"):
+        github.workflow_problems(tmp_path / "nope")
+
+
+def test_yaml_extension_is_read_too(tmp_path):
+    assert len(messages(repo(tmp_path, {"a.yaml": GOOD.replace(SHA, "v7")}))) == 1
+
+
+def test_a_job_with_read_permissions_must_still_drop_credentials(tmp_path):
+    keep = GOOD.replace("            with:\n              persist-credentials: false\n", "").replace(
+        "        runs-on:", "        permissions:\n          contents: read\n          pull-requests: write\n"
+                           "        runs-on:")
+    assert len(messages(repo(tmp_path, {"a.yml": keep}))) == 1
+
+
+def test_a_write_all_job_may_keep_credentials_but_a_write_all_top_fails(tmp_path):
+    keep = GOOD.replace("            with:\n              persist-credentials: false\n", "").replace(
+        "        runs-on:", "        permissions: write-all\n        runs-on:")
+    assert messages(repo(tmp_path / "job", {"a.yml": keep})) == []
+    top = GOOD.replace("permissions:\n      contents: read", "permissions: write-all")
+    assert len(messages(repo(tmp_path / "top", {"a.yml": top}))) == 1
+
+
+@pytest.mark.parametrize("uses", [f"Actions/Checkout@{SHA}", f"actions/checkout/.@{SHA}"])
+def test_checkout_is_matched_whatever_its_case_or_subpath(tmp_path, uses):
+    keep = GOOD.replace("            with:\n              persist-credentials: false\n", "").replace(
+        f"actions/checkout@{SHA}", uses)
+    assert len(messages(repo(tmp_path, {"a.yml": keep}))) == 1
+
+
+@pytest.mark.parametrize("uses", ["./../../other/action@main", "./x@main", "./a/../../b"])
+def test_a_local_path_may_not_carry_a_ref_or_climb_out(tmp_path, uses):
+    wf = GOOD.replace("./local-action", uses)
+    [m] = messages(repo(tmp_path, {"a.yml": wf}))
+    assert "is not pinned" in m
+
+
+def test_composite_actions_keep_rules_two_and_three(tmp_path):
+    root = repo(tmp_path, {"a.yml": GOOD})
+    act = root / ".github" / "actions" / "foo" / "action.yml"
+    act.parent.mkdir(parents=True)
+    act.write_text(textwrap.dedent(f"""\
+        name: foo
+        runs:
+          using: composite
+          steps:
+            - uses: evil/action@main
+            - uses: actions/checkout@{SHA}
+            - uses: actions/checkout@{SHA}
+              with:
+                persist-credentials: false
+            - run: true
+              shell: bash
+    """))
+    (root / "node_modules" / "x").mkdir(parents=True)
+    (root / "node_modules" / "x" / "action.yml").write_text("runs:\n  using: composite\n  steps:\n    - uses: a/b@v1\n")
+    (root / "js").mkdir()
+    (root / "js" / "action.yaml").write_text("runs:\n  using: node20\n  main: index.js\n")
+    ps = github.workflow_problems(root)
+    assert [(p.path, p.line) for p in ps] == [(".github/actions/foo/action.yml", 5),
+                                              (".github/actions/foo/action.yml", 6)]
+    assert "evil/action@main" in ps[0].message and "keeps the token" in ps[1].message
+
+
+def test_control_characters_from_the_file_are_escaped(tmp_path):
+    wf = GOOD.replace("./local-action", '"a/b@v1\\n::stop-commands::x"')
+    [m] = messages(repo(tmp_path, {"a.yml": wf}))
+    assert "\n" not in m and "\\n::stop-commands::" in m
 
 
 def test_cli_exit_codes(tmp_path, capsys):

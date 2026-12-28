@@ -94,23 +94,36 @@ other five.
 
 `qqgate workflows [ROOT...]` holds every GitHub Actions workflow to three rules, read from the YAML
 (nothing runs): `permissions:` at the top granting nothing above read (a job asks for its own
-writes); every `uses:` pinned to a full 40-hex commit (or a local `./` path, or an image by sha256
-digest); every `actions/checkout` with `persist-credentials: false`, unless that job's own
-`permissions:` grant `contents: write` (it checks out to push). Exit 0 ok, 1 a problem, 2 a file
-that is not YAML. gate's presubmit runs it on gate itself (required). Every repo in
-`settings/github.toml` is swept from its default branch, so a new repo cannot skip it: the
-`settings-drift` job warns, and the daily `drift` workflow fails until that repo fixes its files.
+writes); every `uses:` pinned to a full 40-hex commit (or a local `./` path with no ref and no `..`,
+or an image by sha256 digest); every `actions/checkout` with `persist-credentials: false`, unless
+that job's own `permissions:` grant `contents: write` (it checks out to push). The last two rules
+also hold inside every composite action (`action.yml`) in the repo, since a `./` step runs it with
+the job's token. A file that is not valid YAML is a problem of its own and the sweep goes on. Exit 0
+ok, 1 a problem, 2 a ROOT that does not exist or cannot be read. gate's presubmit runs it on gate
+itself (required).
+
+The org-wide sweep covers `qqgate repos --registry <infra-config main>/config/repos.toml`: every
+repo in `settings/github.toml` plus every repo infra-config's registry names, so a product onboarded
+there is swept even before gate's settings list it. The `settings-drift` presubmit job only warns.
+The daily `drift` workflow has one job per question, so each is red on its own: `workflows` fails
+until every repo fixes its files; `settings` fails on drift, including a registry repo missing from
+`settings/github.toml` (`qqgate repos --check`).
 
 ## Settings drift
 
 `qqgate settings drift --config DIR [--repo NAME]` compares what GitHub enforces on each repo
 (rulesets, the merge queue, `allow_auto_merge`) with what `settings apply` would write, with GETs
-only. A ruleset of ours that is missing or differs, or a setting that differs, is drift (exit 1):
-a settings PR that was merged but never applied, or a rule changed in the UI. GitHub shows bypass
-actors and merge settings only to admins; with a lesser token those print as `unknown`, never as a
-match, and the rest of the ruleset is still compared; a repo that cannot be read at all exits 2. The daily `drift` workflow (05:23 UTC) runs
-it with the job's own read-only token. To fix drift, an admin runs `scripts/apply.sh`
-([docs/apply-settings.md](docs/apply-settings.md)); the dry run shows the same differences.
+only. Drift (exit 1) is a ruleset of ours that is missing or differs, a ruleset on the repo that
+settings do not name, classic branch protection, or a setting that differs: a settings PR that was
+merged but never applied, or a rule changed in the UI. A ruleset prints `ok` only when every field
+of ours was read and matched. GitHub shows bypass actors, merge settings and classic protection
+only to admins; with a lesser token those print as `unknown` with what was not checked, never as a
+match, and the summary says so. A repo that cannot be read, or a ruleset whose enforcement, target,
+conditions or rules are missing from GitHub's answer, exits 2. The daily `drift` workflow (05:23
+UTC) runs it with the job's own read-only token, so bypass actors and `allow_auto_merge` are not
+checked there; an admin's run of the same command checks them. To fix drift, an admin runs
+`scripts/apply.sh` ([docs/apply-settings.md](docs/apply-settings.md)); the dry run shows the same
+differences.
 
 ## Gate timing (V0-GAT-04)
 

@@ -1115,7 +1115,7 @@ def test_main_required_approvals_is_an_integer_from_0_to_10(s, cfg, config_root,
 
 # --- settings drift (live GitHub vs settings/github.toml, GETs only) ---------------------------
 
-def _drift_github(monkeypatch, live_rulesets: dict, repo_info: dict):
+def _drift_github(monkeypatch, live_rulesets: dict, repo_info: dict, protection=None):
     calls = []
 
     def fake(method, url, token, body=None):
@@ -1125,35 +1125,85 @@ def _drift_github(monkeypatch, live_rulesets: dict, repo_info: dict):
             return [{"name": n, "id": i} for i, n in enumerate(live_rulesets)]
         if "/rulesets/" in url:
             return list(live_rulesets.values())[int(url.rsplit("/", 1)[1])]
+        if url.endswith("/protection"):
+            if protection is None:
+                raise GateError(f"GitHub API GET {url}: 404 Not Found: "
+                                '{"message":"Branch not protected","status":"404"}')
+            if isinstance(protection, Exception):
+                raise protection
+            return protection
         return repo_info
 
     monkeypatch.setattr(github, "_send", fake)
     return calls
 
 
+RULES = [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": 0}}]
+COND = {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}
+
+
+def _rs(name, **kw):
+    return {"name": name, "target": "branch", "enforcement": "active", "conditions": COND, "rules": RULES,
+            "bypass_actors": [], **kw}
+
+
 def test_drift_repo_reports_missing_differing_and_hidden(monkeypatch):
-    wanted = [{"name": "a", "enforcement": "active", "bypass_actors": []},
-              {"name": "b", "enforcement": "active", "bypass_actors": []},
-              {"name": "c", "enforcement": "active", "bypass_actors": []},
-              {"name": "d", "enforcement": "active"}]
-    live = {"a": {"name": "a", "enforcement": "active", "bypass_actors": [], "id": 1},
-            "b": {"name": "b", "enforcement": "evaluate", "bypass_actors": []},
-            "c": {"name": "c", "enforcement": "active"}}   # a non-admin token sees no bypass_actors
-    calls = _drift_github(monkeypatch, live, {"allow_auto_merge": False})
+    wanted = [_rs("a"), _rs("b"), _rs("c"), _rs("d")]
+    hidden_c = {k: v for k, v in _rs("c").items() if k != "bypass_actors"}   # a non-admin token
+    live = {"a": {**_rs("a"), "id": 1, "source": "x"}, "b": _rs("b", enforcement="evaluate"), "c": hidden_c,
+            "extra": _rs("extra")}
+    calls = _drift_github(monkeypatch, live, {"allow_auto_merge": False, "default_branch": "main"})
     out = github.drift_repo("quirq-ai", "gate", wanted, {"allow_auto_merge": True}, None)
     assert out == [("ok", "ruleset a matches"),
                    ("DRIFT", "ruleset b differs: enforcement"),
-                   ("ok", "ruleset c matches"),
-                   ("unknown", "ruleset c: bypass_actors not visible to this token"),
+                   ("unknown", "ruleset c: the rest matches, but bypass_actors not checked (not visible to this "
+                               "token; needs admin)"),
                    ("DRIFT", "ruleset d is missing (apply would create it)"),
-                   ("DRIFT", "setting allow_auto_merge is false, settings say true")]
+                   ("DRIFT", "ruleset extra is on the repo but not in settings (added outside gate)"),
+                   ("DRIFT", "setting allow_auto_merge is false, settings say true"),
+                   ("ok", "no classic branch protection on main")]
     assert set(calls) == {"GET"}
 
 
+@pytest.mark.parametrize("field, change", [("rules", [{"type": "deletion"}]),
+                                           ("rules", RULES[:1] + [{"type": "pull_request", "parameters":
+                                                                   {"required_approving_review_count": 1}}]),
+                                           ("conditions", {"ref_name": {"include": ["~ALL"], "exclude": []}}),
+                                           ("target", "tag"), ("bypass_actors", [{"actor_id": 5}])])
+def test_drift_repo_compares_every_field(monkeypatch, field, change):
+    _drift_github(monkeypatch, {"m": _rs("m", **{field: change})}, {"default_branch": "main"})
+    [first, *_] = github.drift_repo("quirq-ai", "gate", [_rs("m")], {}, None)
+    assert first[0] == "DRIFT" and field in first[1]
+
+
+@pytest.mark.parametrize("missing", ["rules", "conditions", "enforcement", "target"])
+def test_drift_repo_never_matches_a_ruleset_it_could_not_read(monkeypatch, missing):
+    live = {k: v for k, v in _rs("m").items() if k != missing}
+    _drift_github(monkeypatch, {"m": live}, {"default_branch": "main"})
+    out = github.drift_repo("quirq-ai", "gate", [_rs("m")], {}, None)
+    assert out[0] == ("unread", f"ruleset m: GitHub's answer has no {missing}, so it was not compared")
+    assert not any(level == "ok" and "ruleset" in line for level, line in out)
+    _drift_github(monkeypatch, {"m": {}}, {"default_branch": "main"})
+    assert github.drift_repo("quirq-ai", "gate", [_rs("m")], {}, None)[0][0] == "unread"
+
+
+def test_drift_repo_classic_protection(monkeypatch):
+    _drift_github(monkeypatch, {}, {"default_branch": "main"},
+                  protection={"required_status_checks": {"contexts": ["ci"]}})
+    assert github.drift_repo("quirq-ai", "gate", [], {}, None) == [
+        ("DRIFT", "classic branch protection on main (required checks: ci); gate uses rulesets only, and it "
+                  "stacks with them")]
+    _drift_github(monkeypatch, {}, {"default_branch": "main"},
+                  protection=GateError("GitHub API GET x: 404 Not Found: {\"message\":\"Not Found\"}"))
+    assert github.drift_repo("quirq-ai", "gate", [], {}, None) == [
+        ("unknown", "classic branch protection on main: not checked (needs admin)")]
+
+
 def test_drift_repo_setting_hidden_is_unknown(monkeypatch):
-    _drift_github(monkeypatch, {}, {"name": "gate"})
+    _drift_github(monkeypatch, {}, {"name": "gate", "default_branch": "main"})
     assert github.drift_repo("quirq-ai", "gate", [], {"allow_auto_merge": True}, None) == [
-        ("unknown", "setting allow_auto_merge: not visible to this token (needs admin)")]
+        ("unknown", "setting allow_auto_merge: not checked (not visible to this token; needs admin)"),
+        ("ok", "no classic branch protection on main")]
 
 
 def test_settings_drift_cli(apply_env, config_root, capsys):
@@ -1176,5 +1226,35 @@ def test_settings_drift_cli(apply_env, config_root, capsys):
     assert "done     1 drift(s), 1 unknown, 3 repo(s)" in out
     assert seen == {"gate": "t", "sync": "t", "toolchains": "t"}
     assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "sync"]) == 2
+    capsys.readouterr()
     apply_env.setattr(github, "drift_repo", lambda *a: [("ok", "fine"), ("unknown", "bypass_actors hidden")])
     assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate"]) == 0
+    assert "not checked: 1 item(s) above marked unknown or unread" in capsys.readouterr().out
+    apply_env.setattr(github, "drift_repo", lambda *a: [("unread", "ruleset m: no rules")])
+    assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate"]) == 2
+
+
+def test_settings_drift_warns_when_config_is_not_at_the_pin(apply_env, config_root, capsys):
+    from qqgate import cli
+    apply_env.setattr(github, "drift_repo", lambda *a: [("ok", "fine")])
+    apply_env.setattr(cli, "_config_at_pin", lambda root: "--config x is at abc, not pins.toml's infra-config def")
+    assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate"]) == 0
+    assert "WARNING  --config x is at abc" in capsys.readouterr().out
+
+
+def test_repos_sweeps_the_registry_too(tmp_path, capsys):
+    from qqgate import cli
+    reg = tmp_path / "repos.toml"
+    reg.write_text('[area]\nname = "repos"\n[[repo]]\nname = "gate"\nsource = "github.com/quirq-ai/gate"\n'
+                   '[[repo]]\nname = "newbie"\nsource = "github.com/Quirq-AI/newbie"\n'
+                   '[[repo]]\nname = "else"\nsource = "github.com/other/else"\n')
+    listed = [r["name"] for r in settings.load_settings("github")["repo"]]
+    assert cli.main(["repos", "--registry", str(reg)]) == 0
+    out, err = capsys.readouterr()
+    assert out.split() == sorted(set(listed) | {"newbie"})
+    assert "quirq-ai/newbie is in" in err and "else" not in out
+    assert cli.main(["repos", "--registry", str(reg), "--check", "--github"]) == 1
+    assert "::error::quirq-ai/newbie" in capsys.readouterr().err
+    reg.write_text('[[repo]]\nname = "gate"\nsource = "github.com/quirq-ai/gate"\n')
+    assert cli.main(["repos", "--registry", str(reg), "--check"]) == 0
+    assert cli.main(["repos", "--registry", str(tmp_path / "nope.toml")]) == 2
