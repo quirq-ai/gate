@@ -18,9 +18,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 from qqgate.errors import GateError
@@ -460,6 +462,41 @@ def plan_repo_settings(owner: str, repo: str, wanted: dict, token: str) -> list[
              "body": {k: v}, "diff": [], "now": live.get(k)} for k, v in sorted(wanted.items())]
 
 
+def drift_repo(owner: str, repo: str, wanted: list[dict], wanted_settings: dict,
+               token: str | None) -> list[tuple[str, str]]:
+    """`settings drift` for one repo, GETs only: ("ok" | "DRIFT" | "unknown", line) per ruleset of
+    ours and per repo setting. GitHub shows a ruleset's bypass actors and a repo's merge settings
+    only to admins; a field it leaves out is `unknown`, and the rest of the ruleset is still compared."""
+    out: list[tuple[str, str]] = []
+    base = f"{API}/repos/{owner}/{repo}/rulesets"
+    existing = {r["name"]: r["id"] for r in _send("GET", f"{base}?includes_parents=false&per_page=100", token)
+                if isinstance(r, dict)}
+    for rs in wanted:
+        if rs["name"] not in existing:
+            out.append(("DRIFT", f"ruleset {rs['name']} is missing (apply would create it)"))
+            continue
+        live = _send("GET", f"{base}/{existing[rs['name']]}", token)
+        hidden = sorted(k for k in rs if k not in live) if isinstance(live, dict) else []
+        ours = {k: v for k, v in rs.items() if k not in hidden}
+        diff = _diff(live, ours)
+        if diff:
+            out.append(("DRIFT", f"ruleset {rs['name']} differs: {', '.join(diff)}"))
+        else:
+            out.append(("ok", f"ruleset {rs['name']} matches"))
+        if hidden:
+            out.append(("unknown", f"ruleset {rs['name']}: {', '.join(hidden)} not visible to this token"))
+    if wanted_settings:
+        info = _send("GET", f"{API}/repos/{owner}/{repo}", token)
+        for k, v in sorted(wanted_settings.items()):
+            if k not in info:
+                out.append(("unknown", f"setting {k}: not visible to this token (needs admin)"))
+            elif info[k] != v:
+                out.append(("DRIFT", f"setting {k} is {json.dumps(info[k])}, settings say {json.dumps(v)}"))
+            else:
+                out.append(("ok", f"setting {k} = {json.dumps(v)}"))
+    return out
+
+
 def _change(where: str, rs: dict, url: str, live: dict | None) -> dict:
     if live is None:
         return {"where": where, "name": rs["name"], "action": "create", "method": "POST", "url": url, "body": rs,
@@ -631,3 +668,119 @@ def _get_list(url: str, token: str | None) -> list[dict]:
         if len(items) < 100:
             return out
         page += 1
+
+
+# --- workflow guard ---------------------------------------------------------------------------
+# Workflow guard: three rules every GitHub Actions workflow in the org keeps (the CI/CD plan's item 19;
+# audit lessons from every qq repo).
+#
+# 1. `permissions:` at the top of the workflow, granting nothing above read. A job that needs more
+#    asks for it in its own `permissions:`, so the default token of every other job stays read-only.
+# 2. Every `uses:` names a full 40-hex commit (or a local `./` path, or a container image by its
+#    sha256 digest). A tag or branch can be moved under us; a commit cannot.
+# 3. Every `actions/checkout` step sets `persist-credentials: false`, so later steps (and anything
+#    they run) cannot reuse the token from `.git/config`. The one exception is a job whose own
+#    `permissions:` grant `contents: write`: it checks out in order to push, and says so where a
+#    reviewer sees it.
+#
+# Backend: GitHub. The rules read the YAML only; nothing runs. `qqgate workflows [ROOT]` exits 0
+# when every workflow keeps them, 1 when one does not, 2 when a file cannot be read.
+
+PINNED_USES = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$")
+IMAGE = re.compile(r"^[a-z]+://[^@\s]+@sha256:[0-9a-f]{64}$")   # a container image, by digest
+READ_ONLY_PERMS = {"read", "none"}
+
+
+@dataclass(frozen=True)
+class WorkflowProblem:
+    path: str
+    line: int
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}: {self.message}"
+
+
+def _line(text: str, needle: str, start: int = 0) -> int:
+    i = text.find(needle, start)
+    return text.count("\n", 0, i) + 1 if i >= 0 else 1
+
+
+def _top_permissions(perm) -> str | None:
+    """Why the top-level permissions are not read-only, or None when they are."""
+    if perm is None:
+        return "no top-level `permissions:`; add `permissions: contents: read` (jobs ask for more themselves)"
+    if perm == {} or perm == "read-all":
+        return None
+    if isinstance(perm, str):
+        return f"top-level `permissions: {perm}` grants more than read; use `contents: read`"
+    if not isinstance(perm, dict):
+        return f"top-level `permissions:` is not a mapping: {perm!r}"
+    loud = sorted(k for k, v in perm.items() if str(v) not in READ_ONLY_PERMS)
+    if loud:
+        return (f"top-level `permissions:` grants {', '.join(f'{k}: {perm[k]}' for k in loud)}; keep the top "
+                "read-only and grant writes in the job that needs them")
+    return None
+
+
+def _job_writes_contents(job: dict, top) -> bool:
+    perm = job.get("permissions")
+    if perm is None:
+        return False  # the top is read-only (rule 1), or rule 1 already reports it
+    if perm == "write-all":
+        return True
+    return isinstance(perm, dict) and str(perm.get("contents")) == "write"
+
+
+def workflow_file_problems(path: Path, rel: str | None = None) -> list[WorkflowProblem]:
+    import yaml  # as in settings.workflow_jobs: only the commands that read YAML need it
+    rel = rel or str(path)
+    try:
+        text = path.read_text()
+        doc = yaml.safe_load(text)
+    except (OSError, UnicodeDecodeError) as e:
+        raise GateError(f"{rel}: cannot read: {e}") from None
+    except yaml.YAMLError as e:
+        raise GateError(f"{rel}: not valid YAML: {e}") from None
+    if not isinstance(doc, dict):
+        return [WorkflowProblem(rel, 1, "not a workflow (the file is not a YAML mapping)")]
+    out: list[WorkflowProblem] = []
+    top = doc.get("permissions")
+    why = _top_permissions(top)
+    if why:
+        out.append(WorkflowProblem(rel, _line(text, "permissions:") if top is not None else 1, why))
+    for job_id, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        at = max(text.find(f"{job_id}:"), 0)
+        uses = job.get("uses")
+        if isinstance(uses, str) and not (uses.startswith("./") or PINNED_USES.match(uses)):
+            out.append(WorkflowProblem(rel, _line(text, uses, at),
+                               f"job {job_id}: `uses: {uses}` is not pinned to a full 40-hex commit"))
+        for step in job.get("steps") or ():
+            if not isinstance(step, dict) or not isinstance(step.get("uses"), str):
+                continue
+            u = step["uses"].strip()
+            # Steps are in file order, so each one's line is the next `uses: <u>` after the last.
+            found = text.find(u, at)
+            at = found + len(u) if found >= 0 else at
+            line = text.count("\n", 0, found) + 1 if found >= 0 else 1
+            if not (u.startswith("./") or PINNED_USES.match(u) or IMAGE.match(u)):
+                out.append(WorkflowProblem(rel, line, f"job {job_id}: `uses: {u}` is not pinned to a full 40-hex commit "
+                                              "(or an image by sha256 digest)"))
+            if u.split("@", 1)[0].lower() == "actions/checkout":
+                persist = (step.get("with") or {}).get("persist-credentials")
+                if persist is not False and str(persist).lower() != "false" and not _job_writes_contents(job, top):
+                    out.append(WorkflowProblem(rel, line, f"job {job_id}: actions/checkout keeps the token in .git/config; "
+                                                  "add `with: persist-credentials: false` (or grant the job "
+                                                  "`contents: write` if it checks out to push)"))
+    return out
+
+
+def workflow_problems(root: Path) -> list[WorkflowProblem]:
+    """Every workflow under ROOT/.github/workflows, paths relative to ROOT."""
+    wfs = root / ".github" / "workflows"
+    out: list[WorkflowProblem] = []
+    for wf in sorted(p for p in wfs.glob("*") if p.suffix in (".yml", ".yaml") and p.is_file()):
+        out += workflow_file_problems(wf, str(wf.relative_to(root)))
+    return out

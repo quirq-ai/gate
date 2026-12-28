@@ -1,0 +1,57 @@
+# Daily drift check (CI/CD next steps, items 18 and 19). Read-only: GETs and anonymous clones only.
+#   1. settings drift: what GitHub enforces on every repo in settings/github.toml (rulesets, merge
+#      queue, auto-merge) against what `qqgate settings apply` would write. A merged settings change
+#      that nobody applied, or a rule edited in the UI, turns this red.
+#   2. the workflow guard over every repo's default branch.
+# Not a required check; a red run is mailed to whoever last changed the schedule. No secret: the
+# job's own token reads public repos. Fields GitHub shows only to admins print as `unknown`.
+name: drift
+on:
+  schedule:
+    - cron: "23 5 * * *"   # daily 05:23 UTC, before the 05:47 compat check
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: read the infra-config pin
+        id: pin
+        run: python -c "import tomllib; print('commit=' + tomllib.load(open('pins.toml', 'rb'))['infra-config']['commit'])" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: quirq-ai/infra-config
+          ref: ${{ steps.pin.outputs.commit }}
+          path: .qq/infra-config
+          persist-credentials: false
+      - run: python -m pip install --quiet -e .
+      - name: live settings match settings/github.toml
+        id: settings
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: qqgate settings drift --config .qq/infra-config
+      - name: clone every repo's default branch (public, read-only)
+        run: |
+          for r in $(python -c "import tomllib; print(' '.join(r['name'] for r in tomllib.load(open('settings/github.toml','rb'))['repo']))"); do
+            git clone --quiet --depth 1 "https://github.com/quirq-ai/$r" ".qq/repos/$r"
+          done
+      - name: every repo's workflows keep the workflow guard
+        id: workflows
+        continue-on-error: true
+        run: qqgate workflows .qq/repos/*
+      - name: verdict
+        env:
+          SETTINGS: ${{ steps.settings.outcome }}
+          WORKFLOWS: ${{ steps.workflows.outcome }}
+        run: |
+          echo "settings drift: $SETTINGS; workflow guard: $WORKFLOWS"
+          [ "$SETTINGS" = success ] && [ "$WORKFLOWS" = success ]

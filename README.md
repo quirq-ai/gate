@@ -90,6 +90,28 @@ targets, and are skipped. Each core repo adds
 sync does not yet). gate runs it in its own presubmit; this repo's `settings-drift` job sweeps the
 other five.
 
+## Workflow guard
+
+`qqgate workflows [ROOT...]` holds every GitHub Actions workflow to three rules, read from the YAML
+(nothing runs): `permissions:` at the top granting nothing above read (a job asks for its own
+writes); every `uses:` pinned to a full 40-hex commit (or a local `./` path, or an image by sha256
+digest); every `actions/checkout` with `persist-credentials: false`, unless that job's own
+`permissions:` grant `contents: write` (it checks out to push). Exit 0 ok, 1 a problem, 2 a file
+that is not YAML. gate's presubmit runs it on gate itself (required). Every repo in
+`settings/github.toml` is swept from its default branch, so a new repo cannot skip it: the
+`settings-drift` job warns, and the daily `drift` workflow fails until that repo fixes its files.
+
+## Settings drift
+
+`qqgate settings drift --config DIR [--repo NAME]` compares what GitHub enforces on each repo
+(rulesets, the merge queue, `allow_auto_merge`) with what `settings apply` would write, with GETs
+only. A ruleset of ours that is missing or differs, or a setting that differs, is drift (exit 1):
+a settings PR that was merged but never applied, or a rule changed in the UI. GitHub shows bypass
+actors and merge settings only to admins; with a lesser token those print as `unknown`, never as a
+match, and the rest of the ruleset is still compared. The daily `drift` workflow (05:23 UTC) runs
+it with the job's own read-only token. To fix drift, an admin runs `scripts/apply.sh`
+([docs/apply-settings.md](docs/apply-settings.md)); the dry run shows the same differences.
+
 ## Gate timing (V0-GAT-04)
 
 Scorecard v0 (test-pipelines) reports gate time per repo as p50 and p90 of queue entry to verdict,

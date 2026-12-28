@@ -67,6 +67,8 @@ jobs:
           "$RUNNER_TEMP/apply/bin/qqgate" settings plan --config .qq/infra-config > /dev/null
       - name: this repo's shipped code is agnostic (V0-GAT-02)
         run: qqgate guard --repo gate --github .
+      - name: this repo's workflows keep the workflow guard (read-only top permissions, pinned uses, no persisted checkout token)
+        run: qqgate workflows --github .
       - name: a planted pytest string in a core repo fails the guard (V0-GAT-02 done-when)
         run: |
           commit=$(python -c "import tomllib; print(tomllib.load(open('pins.toml', 'rb'))['sync']['commit'])")
@@ -112,6 +114,11 @@ jobs:
             qqgate guard --repo "$r" --github ".qq/repos/$r" || failed="$failed $r"
           done
           [ -z "$failed" ] || { echo "::error::not agnostic:$failed"; exit 1; }
+      - name: every repo's workflows keep the workflow guard (warnings here; the daily drift workflow fails on them)
+        run: |
+          # Each repo in settings/github.toml is swept, so a new repo cannot skip the guard. Fixes land
+          # in that repo; until they do, the daily run (drift.yml) is red and this job warns.
+          qqgate workflows .qq/repos/* || echo "::warning::some repos break the workflow guard (listed above)"
       - name: which repos are safe to apply today
         run: |
           infra=$(python -c "import tomllib; print(' '.join('--repo ' + r['name'] for r in tomllib.load(open('settings/github.toml','rb'))['repo'] if r['kind'] == 'infra'))")

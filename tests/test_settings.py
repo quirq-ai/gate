@@ -1111,3 +1111,69 @@ def test_main_required_approvals_is_an_integer_from_0_to_10(s, cfg, config_root,
     s["main"]["required_approvals"] = bad
     with pytest.raises(GateError, match=r"\[main\] required_approvals must be an integer from 0 to 10"):
         settings.build(s, cfg, config_root)
+
+
+# --- settings drift (live GitHub vs settings/github.toml, GETs only) ---------------------------
+
+def _drift_github(monkeypatch, live_rulesets: dict, repo_info: dict):
+    calls = []
+
+    def fake(method, url, token, body=None):
+        calls.append(method)
+        assert method == "GET"
+        if "/rulesets?" in url:
+            return [{"name": n, "id": i} for i, n in enumerate(live_rulesets)]
+        if "/rulesets/" in url:
+            return list(live_rulesets.values())[int(url.rsplit("/", 1)[1])]
+        return repo_info
+
+    monkeypatch.setattr(github, "_send", fake)
+    return calls
+
+
+def test_drift_repo_reports_missing_differing_and_hidden(monkeypatch):
+    wanted = [{"name": "a", "enforcement": "active", "bypass_actors": []},
+              {"name": "b", "enforcement": "active", "bypass_actors": []},
+              {"name": "c", "enforcement": "active", "bypass_actors": []},
+              {"name": "d", "enforcement": "active"}]
+    live = {"a": {"name": "a", "enforcement": "active", "bypass_actors": [], "id": 1},
+            "b": {"name": "b", "enforcement": "evaluate", "bypass_actors": []},
+            "c": {"name": "c", "enforcement": "active"}}   # a non-admin token sees no bypass_actors
+    calls = _drift_github(monkeypatch, live, {"allow_auto_merge": False})
+    out = github.drift_repo("quirq-ai", "gate", wanted, {"allow_auto_merge": True}, None)
+    assert out == [("ok", "ruleset a matches"),
+                   ("DRIFT", "ruleset b differs: enforcement"),
+                   ("ok", "ruleset c matches"),
+                   ("unknown", "ruleset c: bypass_actors not visible to this token"),
+                   ("DRIFT", "ruleset d is missing (apply would create it)"),
+                   ("DRIFT", "setting allow_auto_merge is false, settings say true")]
+    assert set(calls) == {"GET"}
+
+
+def test_drift_repo_setting_hidden_is_unknown(monkeypatch):
+    _drift_github(monkeypatch, {}, {"name": "gate"})
+    assert github.drift_repo("quirq-ai", "gate", [], {"allow_auto_merge": True}, None) == [
+        ("unknown", "setting allow_auto_merge: not visible to this token (needs admin)")]
+
+
+def test_settings_drift_cli(apply_env, config_root, capsys):
+    from qqgate import cli
+    seen = {}
+
+    def fake(owner, repo, wanted, wanted_settings, token):
+        seen[repo] = token
+        if repo == "sync":
+            raise GateError("GitHub API GET x: 403 Forbidden")
+        return [("DRIFT", "ruleset qq-main is missing (apply would create it)")] if repo == "gate" else [("ok", "fine")]
+
+    apply_env.setattr(github, "drift_repo", fake)
+    rc = cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate", "--repo", "sync",
+                   "--repo", "toolchains"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "DRIFT    gate: ruleset qq-main is missing" in out
+    assert "unknown  sync: could not read: GitHub API GET x: 403 Forbidden" in out
+    assert "done     1 drift(s), 1 unknown, 3 repo(s)" in out
+    assert seen == {"gate": "t", "sync": "t", "toolchains": "t"}
+    apply_env.setattr(github, "drift_repo", lambda *a: [("ok", "fine")])
+    assert cli.main(["settings", "drift", "--config", str(config_root), "--repo", "gate"]) == 0
