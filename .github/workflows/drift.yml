@@ -7,7 +7,8 @@
 #   workflows: the workflow guard over the default branch of every repo in settings/github.toml and
 #              infra-config's repos.toml.
 #   admission: each required check's merge-queue time against gate.toml [admission] (V1-GAT-02); a
-#              report, flagged as warnings, never red.
+#              report: a check over the bar or a repo it cannot read is a warning, not red. The job
+#              itself still goes red if its checkout, install or 15-minute limit fails.
 # Not a required check; a red run is mailed to whoever last changed the schedule. No secret: the
 # job's own token reads public repos, so bypass actors and admin-only settings print as `unknown`
 # (not checked), never as a match.
@@ -96,6 +97,9 @@ jobs:
   admission:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read   # list merge-queue workflow runs and their jobs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

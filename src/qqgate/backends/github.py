@@ -928,6 +928,29 @@ def _guarded(fn, path: Path, rel: str, local: list[str]) -> list[WorkflowProblem
         return [WorkflowProblem(rel, 1, f"could not be checked: {type(e).__name__}: {_safe(str(e))[:200]}")]
 
 
+def _resolve_local(u: str, base: Path, seen: set[Path], local: list[str], out: list[WorkflowProblem]) -> None:
+    """Check the local action or reusable workflow `u` names, once."""
+    target = (base / u[2:]).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` points outside the repo"))
+        return
+    if target.is_file() and target.suffix in (".yml", ".yaml"):   # a reusable workflow
+        if target not in seen:
+            seen.add(target)
+            out += _guarded(workflow_file_problems, target, str(target.relative_to(base)), local)
+        return
+    found = [target / n for n in ("action.yml", "action.yaml") if (target / n).is_file()]
+    if not found:
+        out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` names no action.yml in this repo, so it "
+                                            "could not be checked"))
+        return
+    if found[0] not in seen:
+        seen.add(found[0])
+        out += _guarded(action_file_problems, found[0], str(found[0].relative_to(base)), local)
+
+
 def workflow_problems(root: Path) -> list[WorkflowProblem]:
     """Every workflow under ROOT/.github/workflows and every composite action in the repo, paths
     relative to ROOT. Every local `./` action a workflow or action uses is resolved and checked too,
@@ -949,23 +972,9 @@ def workflow_problems(root: Path) -> list[WorkflowProblem]:
         out += _guarded(action_file_problems, a, str(a.relative_to(root)), local)
     while local:
         u = local.pop(0)
-        target = (base / u[2:]).resolve()
         try:
-            target.relative_to(base)
-        except ValueError:
-            out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` points outside the repo"))
-            continue
-        if target.is_file() and target.suffix in (".yml", ".yaml"):   # a reusable workflow
-            if target not in seen:
-                seen.add(target)
-                out += _guarded(workflow_file_problems, target, str(target.relative_to(base)), local)
-            continue
-        found = [target / n for n in ("action.yml", "action.yaml") if (target / n).is_file()]
-        if not found:
-            out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` names no action.yml in this repo, so it "
-                                                "could not be checked"))
-            continue
-        if found[0] not in seen:
-            seen.add(found[0])
-            out += _guarded(action_file_problems, found[0], str(found[0].relative_to(base)), local)
+            _resolve_local(u, base, seen, local, out)
+        except Exception as e:  # noqa: BLE001  one odd path is that path's problem; the sweep goes on
+            out.append(WorkflowProblem(".", 1, f"`uses: {_safe(u)}` could not be checked: "
+                                                f"{type(e).__name__}: {_safe(str(e))[:200]}"))
     return out

@@ -271,3 +271,16 @@ def test_cli_exit_codes(tmp_path, capsys):
 def test_this_repo_keeps_the_rules():
     from tests.conftest import ROOT
     assert github.workflow_problems(ROOT) == []
+
+
+def test_an_odd_local_path_is_its_own_problem_and_the_sweep_goes_on(tmp_path):
+    wf = GOOD.replace("./local-action", '"./a\\0b"')
+    r = repo(tmp_path, {"a.yml": wf, "b.yml": GOOD.replace("persist-credentials: false", "persist-credentials: true")})
+    problems = github.workflow_problems(r)
+    assert any("could not be checked" in p.message and "a\\x00b" in p.message for p in problems)
+    assert any(p.path.endswith("b.yml") for p in problems)
+
+
+def test_admission_output_is_escaped(capsys):
+    from qqgate.cli import _github_safe
+    assert _github_safe("x\n::error file=a::injected") == "x\\n::error file=a::injected"

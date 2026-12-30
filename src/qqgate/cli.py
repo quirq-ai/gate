@@ -680,6 +680,13 @@ def cmd_repos(args) -> int:
     return 1 if args.check and missing else 0
 
 
+def _github_safe(text: str) -> str:
+    """Text read from GitHub or a config file, on one log line: control characters escaped, so it
+    cannot start a workflow command of its own."""
+    from qqgate.backends.github import _safe
+    return _safe(text)
+
+
 def cmd_admission(args) -> int:
     """V1-GAT-02: measure every required check against gate.toml's admission bar (GETs only)."""
     from qqgate import admission
@@ -700,7 +707,7 @@ def cmd_admission(args) -> int:
             durations = mod.check_durations(owner, p.name, p.checks, token, args.runs)
         except GateError as e:
             unread.append(p.name)
-            print(f"unknown  {p.name}: could not read its merge-queue runs: {e}", file=sys.stderr, flush=True)
+            print(f"unknown  {p.name}: could not read its merge-queue runs: {_github_safe(str(e))}", file=sys.stderr, flush=True)
             continue
         results += [admission.judge(p.name, c, durations[c], max_p50, hard) for c in p.checks]
     if args.json:
@@ -708,10 +715,10 @@ def cmd_admission(args) -> int:
                           "checks": [r.as_dict() for r in results], "unread": unread}, indent=2))
     else:
         for r in results:
-            print(f"{r.state:<13} {r.repo} {r.check}: {r.reason}", flush=True)
+            print(f"{r.state:<13} {r.repo} {_github_safe(r.check)}: {_github_safe(r.reason)}", flush=True)
     over = [r for r in results if r.state == "over"]
     for r in over:
-        print(f"::warning::admission bar: {r.repo} {r.check}: {r.reason}", file=sys.stderr)
+        print(f"::warning::admission bar: {r.repo} {_github_safe(r.check)}: {_github_safe(r.reason)}", file=sys.stderr)
     return 1 if over else 2 if unread else 0
 
 
