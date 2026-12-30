@@ -16,12 +16,27 @@
         qq-reserved-tags, from FILE, with --config a data-only qq-config checkout whose qqcfg code comes
         from --infra-config; verify and apply also take --config-commit SHA (verify warns without it,
         apply refuses).
+    qqgate settings drift --config DIR [--repo NAME]
+        Read-only (GETs): does what GitHub enforces match settings/github.toml? Exit 1 when a ruleset
+        of ours is missing or differs, another ruleset or classic branch protection is on the repo,
+        or a repo setting differs; exit 2 when a repo, or a ruleset's rules, could not be read. A
+        field the token cannot see is `unknown`, never a match. Token from QQ_GITHUB_TOKEN or
+        GITHUB_TOKEN (read access is enough).
     qqgate settings check --settings FILE [--repo NAME]
         Read-only (GETs): what already protects each repo in FILE (classic protection, other rulesets,
         required reviews, squash off), its visibility and Actions permissions, whatever its
         readiness. Exit 0 no warnings, 1 warnings, 2 error. Loads no config and no infra-config code.
     qqgate guard --repo NAME [ROOT]   (V0-GAT-02)
         Fail if a core repo's shipped code names a language, build tool or deploy target.
+    qqgate workflows [ROOT...]
+        Workflow guard over each checkout's .github/workflows and composite actions: top-level
+        permissions read-only, every `uses:` pinned to a full commit, every checkout with
+        persist-credentials: false (a job granted contents: write may keep them). A file that is not
+        YAML is a problem. Exit 0 ok, 1 a problem, 2 a ROOT missing or unreadable.
+    qqgate repos --registry REPOS_TOML [--check]
+        The repos the org-wide sweeps cover, one per line: settings/github.toml plus every repo of
+        the same owner in infra-config's repos.toml. --check exits 1 when repos.toml names a repo
+        settings/github.toml does not.
     qqgate queued-at [--event FILE] [--repository OWNER/NAME] [--json]   (V0-GAT-04)
         In a merge_group job: when the change entered the queue, as RFC 3339 UTC. Inside GitHub
         Actions it also exports QQ_QUEUED_AT to GITHUB_ENV for the result sink. Exit 1, nothing
@@ -343,8 +358,10 @@ def cmd_settings(args) -> int:
         cfg, backend, s, plans = _plans(args)
         print(json.dumps(_plan_json(cfg, backend, plans, settings.org_workflows(s, cfg)), indent=2))
         return 0
-    if not args.checkouts:
+    if not args.checkouts and args.action != "drift":
         raise GateError(f"settings {args.action} needs --checkouts DIR with each repo's default branch")
+    if args.action == "drift":
+        return _drift(args)
     if args.action == "verify":
         s, _ = _settings_file(args)
         stale = _user_commits(args, s) if _user_mode(args) else _config_at_pin(Path(args.config))
@@ -505,6 +522,53 @@ def _apply(args) -> int:
     return 1 if not_ready or skipped_org else 0
 
 
+def _drift(args) -> int:
+    """`settings drift`: GETs only. Does what GitHub enforces today match settings/github.toml? Every
+    ruleset of ours and every repo setting is compared with what `apply` would write; a ruleset that
+    is missing or differs, a ruleset settings do not name, classic branch protection, or a setting
+    that differs, is drift (exit 1). A field the token cannot see (bypass actors, repo settings and
+    classic protection need admin) is printed as `unknown`, never as a match; a repo that could not
+    be read, or a ruleset whose rules, conditions, target or enforcement were missing, makes the
+    exit 2. Org rulesets are compared only when enabled. Any token works for public repos; with
+    none, GitHub's anonymous limit (60 requests an hour) is too low for every repo."""
+    if _user_mode(args):
+        raise GateError("settings drift compares gate's own settings; a user org runs `settings check`")
+    stale = _config_at_pin(Path(args.config))
+    if stale:
+        print(f"WARNING  {stale}", flush=True)
+    s, _ = _settings_file(args)
+    data = _plan_without_token(args)
+    s, mod, plans, org = _trusted_plans(data, args.repo, s, Path(args.config))
+    token = os.environ.get("QQ_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
+    owner = s["org"]["owner"]
+    drifted, unknown, unread = [], [], []
+    for p in plans:
+        r = next(r for r in s["repo"] if r["name"] == p.name)
+        try:
+            found = mod.drift_repo(owner, p.name, list(p.rulesets), settings.repo_settings(r), token)
+        except GateError as e:
+            found = [("unknown", f"could not read: {e}")]
+            unread.append(p.name)
+        for level, line in found:
+            print(f"{level:<8} {p.name}: {line}", flush=True)
+            if level == "unread" and p.name not in unread:
+                unread.append(p.name)
+            (drifted if level == "DRIFT" else unknown if level in ("unknown", "unread") else []).append(
+                f"{p.name}: {line}")
+    for w in org:
+        if w.get("enabled", False):
+            unknown.append(f"org {w['ruleset']}: not compared (needs an admin:org token; run apply --org's dry run)")
+            print(f"unknown  org {w['ruleset']}: not compared (an org ruleset needs an admin:org token to read)",
+                  flush=True)
+    print(f"done     {len(drifted)} drift(s), {len(unknown)} unknown, {len(plans)} repo(s)", flush=True)
+    if unknown:
+        # Exit 0 can still leave things unchecked (bypass actors, admin-only settings): say so.
+        print(f"not checked: {len(unknown)} item(s) above marked unknown or unread; "
+              "a match covers only what was read", flush=True)
+    # A repo, or a ruleset's rules, that could not be read is not a match: exit 2, "could not decide".
+    return 1 if drifted else 2 if unread else 0
+
+
 def _check(args) -> int:
     """`settings check`: read-only, for a user org's settings file. It holds the token, so it reads
     only that file: no config and no infra-config code."""
@@ -569,6 +633,49 @@ def cmd_guard(args) -> int:
     return 1 if findings else 0
 
 
+def cmd_workflows(args) -> int:
+    """The workflow guard over one or more checkouts; each problem is printed with its repo."""
+    mod = backends.load(args.backend)
+    bad = unread = 0
+    for root in args.roots:
+        r = Path(root)
+        name = r.resolve().name
+        try:  # each repo on its own: one that cannot be read must not hide the rest
+            problems = mod.workflow_problems(r)
+        except GateError as e:
+            print(f"::error::{e}" if args.github else f"{name}: not checked: {e}", flush=True)
+            unread += 1
+            continue
+        for p in problems:
+            print(f"::error file={p.path},line={p.line}::{p.message}" if args.github else f"{name}: {p}")
+        print(f"{name}: {len(problems)} workflow problem(s)" if problems else f"{name}: workflows ok", flush=True)
+        bad += bool(problems)
+    return 1 if bad else 2 if unread else 0
+
+
+def cmd_repos(args) -> int:
+    """Every repo of ours that the org-wide sweeps cover, one per line: the repos in
+    settings/github.toml plus every repo infra-config's registry (repos.toml) names under the same
+    owner, so a product the registry onboarded is swept even before gate's settings list it. With
+    --check, a registry repo missing from settings/github.toml exits 1."""
+    s = settings.load_settings("github")
+    owner = s["org"]["owner"]
+    listed = [r["name"] for r in s["repo"]]
+    try:
+        registry = tomllib.loads(Path(args.registry).read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise GateError(f"--registry {args.registry}: {e}") from None
+    named = backends.load(args.backend).registry_repos(registry, owner)
+    missing = [n for n in named if n not in listed]
+    for n in missing:
+        tag = ("::error::" if args.check else "::warning::") if args.github else "qqgate: "
+        print(f"{tag}{owner}/{n} is in {args.registry} but not in "
+              "settings/github.toml, so apply and settings drift do not cover it", file=sys.stderr, flush=True)
+    for n in sorted(set(listed) | set(named)):
+        print(n)
+    return 1 if args.check and missing else 0
+
+
 def cmd_queued_at(args) -> int:
     event_path = args.event or os.environ.get("GITHUB_EVENT_PATH")
     repository = args.repository or os.environ.get("GITHUB_REPOSITORY")
@@ -612,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
             g.add_argument("--sha", help="commit to read check results for from the backend")
     st = sub.add_parser("settings", help="merge queue and rulesets as code (V0-ORG-03)", allow_abbrev=False)
     st.set_defaults(fn=cmd_settings)
-    st.add_argument("action", choices=["plan", "verify", "apply", "check"])
+    st.add_argument("action", choices=["plan", "verify", "apply", "check", "drift"])
     st.add_argument("--config", help="infra-config checkout (pins.toml [infra-config]); with --settings, the "
                                      "qq-config checkout (data only). Not for check")
     st.add_argument("--settings", metavar="FILE", help="a user org's settings instead of gate's own (one-command setup)")
@@ -633,6 +740,19 @@ def main(argv: list[str] | None = None) -> int:
     gd.add_argument("--repo", required=True, help="core repo name (guard/terms.toml core)")
     gd.add_argument("--github", action="store_true", help="print GitHub annotations")
     gd.add_argument("root", nargs="?", default=".", help="the repo checkout (default: .)")
+    wf = sub.add_parser("workflows", help="workflow guard: top permissions read-only, uses pinned by commit, "
+                                          "checkout without persisted credentials")
+    wf.set_defaults(fn=cmd_workflows)
+    wf.add_argument("--backend", default="github")
+    wf.add_argument("--github", action="store_true", help="print GitHub annotations (one checkout)")
+    wf.add_argument("roots", nargs="*", default=["."], help="repo checkouts (default: .)")
+    rp = sub.add_parser("repos", help="the repos the org-wide sweeps cover: settings/github.toml plus "
+                                      "infra-config's repos.toml")
+    rp.set_defaults(fn=cmd_repos)
+    rp.add_argument("--registry", required=True, help="infra-config's config/repos.toml (its main branch)")
+    rp.add_argument("--check", action="store_true", help="exit 1 when the registry names a repo settings do not")
+    rp.add_argument("--backend", default="github")
+    rp.add_argument("--github", action="store_true", help="print GitHub annotations")
     qa = sub.add_parser("queued-at", help="when this gate run's change entered the queue (V0-GAT-04)")
     qa.set_defaults(fn=cmd_queued_at)
     qa.add_argument("--event", help="the event payload JSON (default: GITHUB_EVENT_PATH)")
