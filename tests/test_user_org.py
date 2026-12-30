@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,12 @@ from qqgate import cli, config, settings
 from qqgate.backends import github
 from qqgate.cli import main
 from qqgate.errors import GateError
+from tests.conftest import infra_config_root
 
 ROOT = Path(__file__).resolve().parent.parent
-PRODUCTS = ("xo-space", "website", "xo", "innernet")
+# The product repos infra-config lists at the pin, so adding or removing one (setup's step 3) needs
+# no edit here.
+PRODUCTS = tuple(r["name"] for r in tomllib.loads((infra_config_root() / "config/repos.toml").read_text())["repo"])
 QQ_CONFIG = ('[[infra_repo]]\nname = "qq-config"\nsource = "github.com/acme/qq-config"\n'
              'visibility = "public"\nwave = 1\nowns = "acme\'s qq config."\nchromium = "infra/config"\n'
              'owners = []\n\n')
@@ -376,6 +380,7 @@ def test_user_apply_plans_only_its_own_rulesets(user_apply, monkeypatch, capsys)
     lines = sorted(line for line in out.splitlines() if line.startswith("plan "))
     assert lines == sorted(f"plan     acme/{r}: create ruleset {n}" for r in ("qq-config",) + PRODUCTS
                            for n in ("qq-main", "qq-reserved-tags"))
+    # qq-main and qq-reserved-tags for qq-config and each product
     assert f"done     dry run: {2 * (1 + len(PRODUCTS))} write(s) planned, 0 repo(s) not ready" in out
 
 

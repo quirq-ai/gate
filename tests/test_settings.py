@@ -391,7 +391,9 @@ def test_plan_prints_json(config_root, capsys):
 
 def test_org_rulesets_run_a_workflow_from_another_repos_main(s, cfg):
     org = {w["ruleset"]: w for w in settings.org_workflows(s, cfg)}
-    assert org["qq-drift"]["targets"] == ["innernet", "website", "xo", "xo-space"] and org["qq-drift"]["enabled"] is False
+    # Every product repo infra-config lists, so adding one (setup's step 3) needs no edit here.
+    products = sorted(r["name"] for r in cfg["repos"]["repo"])
+    assert org["qq-drift"]["targets"] == products and org["qq-drift"]["enabled"] is False
     tc = org["qq-toolchains-promotion-gate"]
     assert tc["targets"] == ["toolchains"] and tc["enabled"] is False   # Free plan (suraj, 2026-10-04)
     rs = github.org_ruleset(tc, ["toolchains"], repository_id=42)

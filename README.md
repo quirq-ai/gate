@@ -90,6 +90,16 @@ targets, and are skipped. Each core repo adds
 sync does not yet). gate runs it in its own presubmit; this repo's `settings-drift` job sweeps the
 other five.
 
+## Admission bar (V1-GAT-02)
+
+`qqgate admission --config DIR [--repo NAME] [--runs N] [--json]` measures every required check
+from its newest completed merge-queue runs (20 by default; GitHub Actions jobs named like the check,
+start to end, failures included) against infra-config `gate.toml [admission]`: the median must stay
+under `max_p50_minutes` (15) and no run may pass `max_minutes` (40, also the queue's own timeout).
+A check over the bar is `over` (exit 1); fewer than 3 runs is `not-measured`, never `within`; a
+repo whose runs cannot be read exits 2. `--json` prints `qq-admission/1` for the scorecard. The
+daily `drift` workflow prints it and warns on anything over the bar.
+
 ## Workflow guard
 
 `qqgate workflows [ROOT...]` holds every GitHub Actions workflow to three rules, read from the YAML
@@ -98,7 +108,9 @@ writes); every `uses:` pinned to a full 40-hex commit (or a local `./` path with
 or an image by sha256 digest); every `actions/checkout` with `persist-credentials: false`, unless
 that job's own `permissions:` grant `contents: write` (it checks out to push). The last two rules
 also hold inside every composite action (`action.yml`) in the repo, since a `./` step runs it with
-the job's token. A file that is not valid YAML is a problem of its own and the sweep goes on. Exit 0
+the job's token, and every `./` action a workflow uses is resolved and checked wherever it
+lives; one with no `action.yml` there is a problem. A file that is not valid YAML, or that fails in
+any other way, is a problem of its own and the sweep goes on. Exit 0
 ok, 1 a problem, 2 a ROOT that does not exist or cannot be read. gate's presubmit runs it on gate
 itself (required).
 
@@ -106,8 +118,8 @@ The org-wide sweep covers `qqgate repos --registry <infra-config main>/config/re
 repo in `settings/github.toml` plus every repo infra-config's registry names, so a product onboarded
 there is swept even before gate's settings list it. The `settings-drift` presubmit job only warns.
 The daily `drift` workflow has one job per question, so each is red on its own: `workflows` fails
-until every repo fixes its files; `settings` fails on drift, including a registry repo missing from
-`settings/github.toml` (`qqgate repos --check`).
+until every repo fixes its files; `settings` fails on drift; `registry` fails while
+infra-config's registry names a repo missing from `settings/github.toml` (`qqgate repos --check`).
 
 ## Settings drift
 

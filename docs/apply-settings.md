@@ -304,7 +304,9 @@ required check or review. It is on in every repo but xo-space, where suraj lands
 - Approvals: per repo. `[main] required_approvals = 0` is the default, and the 13 infra repos keep
   it: their PRs land on green checks alone. Product repos (xo-space, innernet, website) set
   `required_approvals = 1` (suraj, alpha decision 3, 2026-10-06); xo keeps 0 (suraj's choice c,
-  2026-10-21), so its PRs land on `xo-presubmit` alone and every landing deploys xo.quirq.dev. GitHub never counts the PR
+  2026-10-21), so its PRs land on `xo-presubmit` alone and every landing deploys xo.quirq.dev. Since
+  xo #98 a landed commit can also reach PyPI: a `v*` tag on a main commit runs `release.yml`, which
+  publishes quirq-xo through the `pypi` environment, and `v*` tags are not locked. GitHub never counts the PR
   author's own approval, and a push after an approval dismisses it. So an agent PR, opened by the
   agent account, needs suraj's approval after the agent's last push. A product PR opened under
   suraj's own account needs another account with write access, which on innernet and website may
